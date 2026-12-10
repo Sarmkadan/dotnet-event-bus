@@ -194,6 +194,66 @@ public class WebhookHandlerTests
     }
 
     [Fact]
+    public void VerifySignature_ShouldReturnTrue_WhenSignatureComputedIndependently()
+    {
+        // Arrange
+        const string secret = "my-secret";
+        const string payload = "payload-data";
+        var handler = new WebhookHandler(secret);
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        var signature = Convert.ToBase64String(hmac.ComputeHash(Encoding.UTF8.GetBytes(payload)));
+
+        // Act
+        var result = handler.VerifySignature(payload, signature);
+
+        // Assert
+        result.Should().BeTrue();
+    }
+
+    [Fact]
+    public void VerifySignature_ShouldReturnFalse_WhenOneCharacterIsChanged()
+    {
+        // Arrange
+        const string secret = "my-secret";
+        const string payload = "payload-data";
+        var handler = new WebhookHandler(secret);
+        var signature = handler.GenerateSignature(payload);
+        var tampered = (signature[0] == 'A' ? 'B' : 'A') + signature[1..];
+
+        // Act
+        var result = handler.VerifySignature(payload, tampered);
+
+        // Assert
+        result.Should().BeFalse();
+    }
+
+    [Fact]
+    public void VerifySignature_ShouldReturnFalseWithoutThrowing_WhenSignatureIsNotBase64()
+    {
+        // Arrange
+        var handler = new WebhookHandler("my-secret");
+
+        // Act
+        var result = handler.VerifySignature("payload-data", "not*base64!");
+
+        // Assert
+        result.Should().BeFalse();
+    }
+
+    [Fact]
+    public void VerifySignature_ShouldReturnFalse_WhenSignatureIsNullAndSecretIsSet()
+    {
+        // Arrange
+        var handler = new WebhookHandler("my-secret");
+
+        // Act
+        var result = handler.VerifySignature("payload-data", null!);
+
+        // Assert
+        result.Should().BeFalse();
+    }
+
+    [Fact]
     public void UpdateSubscription_ShouldApplyUpdatesAndReturnTrue()
     {
         // Arrange

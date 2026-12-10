@@ -82,23 +82,40 @@ public sealed class WebhookHandler
         if (string.IsNullOrEmpty(_signingSecret))
             return string.Empty;
 
-        using (var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(_signingSecret)))
-        {
-            var hash = hmac.ComputeHash(Encoding.UTF8.GetBytes(payload));
-            return Convert.ToBase64String(hash);
-        }
+        return Convert.ToBase64String(ComputeHmacSha256(_signingSecret, payload));
     }
 
     /// <summary>
     /// Verifies a webhook signature for authenticity.
+    /// Returns false for a null, empty, or non-Base64 <paramref name="providedSignature"/>.
+    /// The comparison runs in constant time with respect to the signature bytes.
     /// </summary>
     public bool VerifySignature(string payload, string providedSignature)
     {
         if (string.IsNullOrEmpty(_signingSecret))
             return true; // No verification if no secret
 
-        var expectedSignature = GenerateSignature(payload);
-        return expectedSignature == providedSignature;
+        if (string.IsNullOrEmpty(providedSignature))
+            return false;
+
+        byte[] providedBytes;
+        try
+        {
+            providedBytes = Convert.FromBase64String(providedSignature);
+        }
+        catch (FormatException)
+        {
+            return false;
+        }
+
+        var expectedBytes = ComputeHmacSha256(_signingSecret, payload);
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, providedBytes);
+    }
+
+    private static byte[] ComputeHmacSha256(string secret, string payload)
+    {
+        using var hmac = new HMACSHA256(Encoding.UTF8.GetBytes(secret));
+        return hmac.ComputeHash(Encoding.UTF8.GetBytes(payload));
     }
 
     /// <summary>
