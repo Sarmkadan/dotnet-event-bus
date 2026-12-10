@@ -109,6 +109,14 @@ public sealed class EventBusOptions
     public TimeSpan RequestTimeout { get; set; } = TimeSpan.FromSeconds(30);
 
     /// <summary>
+    /// Event types that <c>ProcessRawDistributedEventAsync</c> may deserialize in addition to types the bus has
+    /// subscribed to. Matched by <c>FullName</c> or <c>AssemblyQualifiedName</c>. Names that match neither a
+    /// subscribed type nor an entry here are sent to the dead letter queue without deserialization.
+    /// Entries must not be <c>null</c>.
+    /// </summary>
+    public List<Type> KnownEventTypes { get; } = new List<Type>();
+
+    /// <summary>
     /// Validates the configuration options.
     /// Throws if any configuration is invalid.
     /// </summary>
@@ -135,6 +143,9 @@ public sealed class EventBusOptions
 
         if (MaxDeadLetterEntries < 1)
             throw new ValidationException("MaxDeadLetterEntries must be at least 1");
+
+        if (KnownEventTypes.Any(t => t is null))
+            throw new ValidationException("KnownEventTypes cannot contain null entries");
     }
 
     /// <summary>
@@ -176,6 +187,7 @@ public sealed class EventBusOptions
             RequestTimeout = RequestTimeout
         };
         clone.MiddlewareTypes.AddRange(MiddlewareTypes);
+        clone.KnownEventTypes.AddRange(KnownEventTypes);
         return clone;
     }
 

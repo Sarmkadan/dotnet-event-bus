@@ -141,7 +141,7 @@ public interface IEventBus
     /// Processes a raw distributed event payload, attempting deserialization and then publishing.
     /// If deserialization fails, the raw event is sent to the dead letter queue.
     /// </summary>
-    /// <param name="eventType">The event type name used to resolve the target type.</param>
+    /// <param name="eventType">The event type name used to resolve the target type. Only subscribed types and <c>EventBusOptions.KnownEventTypes</c> are resolved.</param>
     /// <param name="rawPayload">The serialized event payload.</param>
     /// <param name="correlationId">Optional correlation ID.</param>
     /// <param name="cancellationToken">The cancellation token.</param>

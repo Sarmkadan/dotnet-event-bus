@@ -40,6 +40,9 @@ public sealed class EventBus : IEventBus
     private readonly SemaphoreSlim _concurrencyLimiter;
     private readonly Dictionary<string, List<Subscription>> _subscriptions = new();
     private readonly Dictionary<string, TaskCompletionSource<object?>> _pendingRequests = new();
+    // Types that raw distributed payloads may be deserialized into, keyed by FullName and AssemblyQualifiedName.
+    // A null value marks a FullName shared by two different types, which must not resolve.
+    private readonly Dictionary<string, Type?> _knownEventTypes = new();
     private readonly object _subscriptionLock = new();
 
     /// <summary>
@@ -82,6 +85,9 @@ public sealed class EventBus : IEventBus
         _eventFormatter = eventFormatter ?? new Formatters.JsonEventFormatter();
         _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
         _concurrencyLimiter = new SemaphoreSlim(_options.MaxConcurrentHandlers);
+
+        foreach (var knownEventType in _options.KnownEventTypes)
+            RegisterKnownEventType(knownEventType);
     }
 
     /// <summary>
@@ -386,6 +392,8 @@ public sealed class EventBus : IEventBus
             new Func<TEvent, CancellationToken, Task>((e, ct) => handler.Handle(e, ct)),
             handler.GetHandlerName());
 
+        RegisterKnownEventType(typeof(TEvent));
+
         lock (_subscriptionLock)
         {
             if (!_subscriptions.ContainsKey(eventType))
@@ -426,6 +434,8 @@ public sealed class EventBus : IEventBus
             handlerName ??
                 $"{eventType}{GeneratedHandlerNameInfix}{Guid.NewGuid().ToString().Substring(0, GeneratedHandlerIdLength)}",
             priority);
+
+        RegisterKnownEventType(typeof(TEvent));
 
         lock (_subscriptionLock)
         {
@@ -714,7 +724,7 @@ public sealed class EventBus : IEventBus
     /// <summary>
     /// Deserializes a raw payload received from a distributed transport and publishes it locally.
     /// </summary>
-    /// <param name="eventType">Assembly-qualified type name of the event, resolved with <c>Type.GetType</c>.</param>
+    /// <param name="eventType">Full or assembly-qualified name of a registered event type. Only types passed to a subscribe method or listed in <see cref="EventBusOptions.KnownEventTypes"/> are resolved; other names are never loaded.</param>
     /// <param name="rawPayload">The serialized event payload.</param>
     /// <param name="correlationId">Correlation identifier for the event.</param>
     /// <param name="cancellationToken">Token that cancels publishing.</param>
@@ -740,7 +750,7 @@ public sealed class EventBus : IEventBus
         // PublishResult requires a message id, so failures need one even when the caller did not supply a correlation id
         correlationId ??= Guid.NewGuid().ToString();
 
-        Type? eventActualType = Type.GetType(eventType);
+        Type? eventActualType = ResolveKnownEventType(eventType);
         if (eventActualType is null)
         {
             _logger?.LogWarning("Unknown event type {EventType}. Sending to dead letter queue.", eventType);
@@ -796,6 +806,47 @@ public sealed class EventBus : IEventBus
             return PublishResult.CreateFailed(correlationId, ex);
         }
     }
+
+    /// <summary>
+    /// Adds an event type to the set that raw distributed payloads may be deserialized into.
+    /// </summary>
+    private void RegisterKnownEventType(Type eventType)
+    {
+        lock (_subscriptionLock)
+        {
+            RegisterKnownEventTypeName(eventType.FullName, eventType);
+            RegisterKnownEventTypeName(eventType.AssemblyQualifiedName, eventType);
+        }
+    }
+
+    private void RegisterKnownEventTypeName(string? name, Type eventType)
+    {
+        if (name is null)
+            return;
+
+        if (!_knownEventTypes.TryGetValue(name, out var existing))
+        {
+            _knownEventTypes[name] = eventType;
+        }
+        else if (existing != eventType)
+        {
+            // Two distinct types share this name (possible across assemblies); leave it unresolvable.
+            _knownEventTypes[name] = null;
+        }
+    }
+
+    /// <summary>
+    /// Returns the registered event type for <paramref name="eventName"/>, or <c>null</c> when the name is not registered
+    /// or is ambiguous. Never loads a type by name.
+    /// </summary>
+    private Type? ResolveKnownEventType(string eventName)
+    {
+        lock (_subscriptionLock)
+        {
+            return _knownEventTypes.TryGetValue(eventName, out var type) ? type : null;
+        }
+    }
+
     /// <summary>
     /// Disposable handle returned from subscribe methods. Disposing it removes the subscription.
     /// </summary>

@@ -9,6 +9,27 @@ namespace DotnetEventBus.Tests;
 public class EventBusOptionsTests
 {
     [Fact]
+    public void Validate_KnownEventTypesContainsNull_ThrowsValidationException()
+    {
+        var options = new EventBusOptions();
+        options.KnownEventTypes.Add(null!);
+
+        Assert.Throws<ValidationException>(() => options.Validate());
+    }
+
+    [Fact]
+    public void Clone_CopiesKnownEventTypes()
+    {
+        var original = new EventBusOptions();
+        original.KnownEventTypes.Add(typeof(string));
+
+        var clone = original.Clone();
+
+        Assert.Equal(original.KnownEventTypes, clone.KnownEventTypes);
+        Assert.NotSame(original.KnownEventTypes, clone.KnownEventTypes);
+    }
+
+    [Fact]
     public void Validate_WithDefaultValues_DoesNotThrow()
     {
         var options = new EventBusOptions();
