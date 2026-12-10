@@ -5,12 +5,14 @@
 // CTO & Software Architect
 // =============================================================================
 
+using System.Collections.Concurrent;
 using Xunit;
 using DotnetEventBus.Services;
 using DotnetEventBus.Configuration;
 using DotnetEventBus.Exceptions;
 using DotnetEventBus.Models;
 using DotnetEventBus.Handlers;
+using DotnetEventBus.Repositories;
 using Microsoft.Extensions.DependencyInjection;
 
 namespace DotnetEventBus.Tests;
@@ -331,6 +333,161 @@ public sealed class EventBusTests
         // Act & Assert
         await Assert.ThrowsAsync<NoHandlersRegisteredException>(
             () => bus.PublishAsync(new TestEvent { Data = "test", Value = 1 }));
+    }
+
+    [Fact]
+    public async Task PublishAsync_WhenHandlerTimesOut_RetriesMaxRetryAttemptsTimes()
+    {
+        // Arrange
+        var invocations = 0;
+        var deadLetters = new InMemoryDeadLetterRepository();
+        var bus = new EventBus(
+            options: new EventBusOptions
+            {
+                DefaultHandlerTimeout = TimeSpan.FromMilliseconds(50),
+                MaxRetryAttempts = 2,
+                RetryDelay = TimeSpan.FromMilliseconds(1)
+            },
+            serviceProvider: new ServiceCollection().BuildServiceProvider(),
+            deadLetterRepository: deadLetters);
+
+        bus.Subscribe<TestEvent>(
+            async (e, ct) =>
+            {
+                Interlocked.Increment(ref invocations);
+                await Task.Delay(Timeout.Infinite, ct);
+            },
+            handlerName: "SlowHandler");
+
+        // Act
+        var result = await bus.PublishAsync(new TestEvent());
+
+        // Assert
+        Assert.Equal(3, invocations);
+        Assert.Equal(1, result.FailedHandlers);
+        Assert.Equal(1, await deadLetters.CountAsync());
+    }
+
+    [Fact]
+    public async Task PublishAsync_WhenCallerCancelsDuringHandler_DoesNotDeadLetter()
+    {
+        // Arrange
+        var invocations = 0;
+        var handlerStarted = new TaskCompletionSource();
+        var deadLetters = new InMemoryDeadLetterRepository();
+        // With no retries the cancelled attempt is the final one, the path that previously wrote a dead letter.
+        var bus = new EventBus(
+            options: new EventBusOptions
+            {
+                MaxRetryAttempts = 0
+            },
+            serviceProvider: new ServiceCollection().BuildServiceProvider(),
+            deadLetterRepository: deadLetters);
+
+        bus.Subscribe<TestEvent>(
+            async (e, ct) =>
+            {
+                Interlocked.Increment(ref invocations);
+                handlerStarted.TrySetResult();
+                await Task.Delay(Timeout.Infinite, ct);
+            },
+            handlerName: "BlockingHandler");
+
+        using var cts = new CancellationTokenSource();
+
+        // Act
+        var publish = bus.PublishAsync(new TestEvent(), cancellationToken: cts.Token);
+        await handlerStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cts.Cancel();
+        await publish;
+
+        // Assert
+        Assert.Equal(1, invocations);
+        Assert.Equal(0, await deadLetters.CountAsync());
+    }
+
+    [Fact]
+    public async Task PublishAsync_WhenCallerCancelsDuringRetryBackOff_DoesNotDeadLetter()
+    {
+        // Arrange
+        var invocations = 0;
+        var deadLetters = new InMemoryDeadLetterRepository();
+        var bus = new EventBus(
+            options: new EventBusOptions
+            {
+                MaxRetryAttempts = 3,
+                RetryDelay = TimeSpan.FromSeconds(10)
+            },
+            serviceProvider: new ServiceCollection().BuildServiceProvider(),
+            deadLetterRepository: deadLetters);
+
+        bus.Subscribe<TestEvent>(
+            async (e, ct) =>
+            {
+                Interlocked.Increment(ref invocations);
+                await Task.CompletedTask;
+                throw new InvalidOperationException("Transient failure");
+            },
+            handlerName: "FailingHandler");
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(300));
+
+        // Act
+        var stopwatch = System.Diagnostics.Stopwatch.StartNew();
+        await bus.PublishAsync(new TestEvent(), cancellationToken: cts.Token);
+        stopwatch.Stop();
+
+        // Assert
+        Assert.Equal(1, invocations);
+        Assert.Equal(0, await deadLetters.CountAsync());
+        Assert.True(
+            stopwatch.Elapsed < TimeSpan.FromSeconds(5),
+            "Cancellation should interrupt the 10 second back-off.");
+    }
+
+    [Fact]
+    public async Task PublishAsync_WithSingleConcurrencySlot_OtherHandlerRunsDuringRetryBackOff()
+    {
+        // Arrange
+        var flakyAttempts = 0;
+        var log = new ConcurrentQueue<string>();
+        var bus = new EventBus(
+            options: new EventBusOptions
+            {
+                MaxConcurrentHandlers = 1,
+                AllowParallelHandling = true,
+                MaxRetryAttempts = 1,
+                RetryDelay = TimeSpan.FromSeconds(2)
+            },
+            serviceProvider: new ServiceCollection().BuildServiceProvider());
+
+        bus.Subscribe<TestEvent>(
+            async (e, ct) =>
+            {
+                var attempt = Interlocked.Increment(ref flakyAttempts);
+                log.Enqueue($"Flaky{attempt}");
+                await Task.CompletedTask;
+                if (attempt == 1)
+                    throw new InvalidOperationException("First attempt fails");
+            },
+            handlerName: "FlakyHandler",
+            priority: 10);
+
+        bus.Subscribe<TestEvent>(
+            async (e, ct) =>
+            {
+                log.Enqueue("Other");
+                await Task.CompletedTask;
+            },
+            handlerName: "OtherHandler",
+            priority: 0);
+
+        // Act
+        var result = await bus.PublishAsync(new TestEvent());
+
+        // Assert
+        Assert.True(result.Success);
+        Assert.Equal(new[] { "Flaky1", "Other", "Flaky2" }, log.ToArray());
     }
 
     private static IEventBus CreateSequentialBus(EventBusOptions options)

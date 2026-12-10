@@ -600,6 +600,11 @@ public sealed class EventBus : IEventBus
     /// Failures after the final attempt are recorded on <paramref name="result"/> and, when enabled,
     /// written to the dead letter repository. The exception is not rethrown.
     /// </summary>
+    /// <remarks>
+    /// A concurrency slot is held only while an attempt runs; it is released during retry back-off.
+    /// When <paramref name="cancellationToken"/> is cancelled, the resulting exception propagates
+    /// without further retries and without a dead letter entry.
+    /// </remarks>
     /// <param name="subscription">The subscription to invoke.</param>
     /// <param name="event">The event instance.</param>
     /// <param name="message">The message associated with the event.</param>
@@ -612,56 +617,60 @@ public sealed class EventBus : IEventBus
         PublishResult result,
         CancellationToken cancellationToken)
     {
-        await _concurrencyLimiter.WaitAsync(cancellationToken);
-        try
+        for (int attempt = 0; attempt <= _options.MaxRetryAttempts; attempt++)
         {
-            for (int attempt = 0; attempt <= _options.MaxRetryAttempts; attempt++)
-            {
-                try
-                {
-                    await InvokeHandler(subscription, @event, cancellationToken);
-                    result.AddSuccessfulHandler(subscription.HandlerName);
-                    return;
-                }
-                catch (Exception ex) when (attempt < _options.MaxRetryAttempts)
-                {
-                    var delay = _options.CalculateRetryDelay(attempt);
-                    _logger?.LogWarning(
-                        ex,
-                        "Handler {HandlerName} failed (attempt {Attempt}/{MaxAttempts}), retrying after {DelayMs}ms",
-                        subscription.HandlerName,
-                        attempt + 1,
-                        _options.MaxRetryAttempts,
-                        delay.TotalMilliseconds);
+            TimeSpan delay;
 
-                    await Task.Delay(delay, cancellationToken);
-                }
-                catch (Exception ex)
+            await _concurrencyLimiter.WaitAsync(cancellationToken);
+            try
+            {
+                await InvokeHandler(subscription, @event, cancellationToken);
+                result.AddSuccessfulHandler(subscription.HandlerName);
+                return;
+            }
+            catch (Exception ex) when (
+                !cancellationToken.IsCancellationRequested && attempt < _options.MaxRetryAttempts)
+            {
+                delay = _options.CalculateRetryDelay(attempt);
+                _logger?.LogWarning(
+                    ex,
+                    "Handler {HandlerName} failed (attempt {Attempt}/{MaxAttempts}), retrying after {DelayMs}ms",
+                    subscription.HandlerName,
+                    attempt + 1,
+                    _options.MaxRetryAttempts,
+                    delay.TotalMilliseconds);
+            }
+            catch (Exception ex) when (!cancellationToken.IsCancellationRequested)
+            {
+                _logger?.LogError(
+                    ex,
+                    "Handler {HandlerName} failed after {MaxAttempts} attempts",
+                    subscription.HandlerName,
+                    _options.MaxRetryAttempts);
+
+                result.AddFailedHandler(subscription.HandlerName, ex);
+
+                if (_options.EnableDeadLetterQueue && subscription.SendToDeadLetterOnFailure)
                 {
-                    _logger?.LogError(
-                        ex,
-                        "Handler {HandlerName} failed after {MaxAttempts} attempts",
+                    var deadLetterEntry = new DeadLetterEntry(
+                        message,
                         subscription.HandlerName,
+                        ex,
                         _options.MaxRetryAttempts);
 
-                    result.AddFailedHandler(subscription.HandlerName, ex);
-
-                    if (_options.EnableDeadLetterQueue && subscription.SendToDeadLetterOnFailure)
-                    {
-                        var deadLetterEntry = new DeadLetterEntry(
-                            message,
-                            subscription.HandlerName,
-                            ex,
-                            _options.MaxRetryAttempts);
-
-                        await _deadLetterRepository.AddAsync(deadLetterEntry, cancellationToken);
-                    }
+                    // CancellationToken.None: the failure is recorded even if the publish is being cancelled.
+                    await _deadLetterRepository.AddAsync(deadLetterEntry, CancellationToken.None);
                 }
+
+                return;
             }
-        }
-        finally
-        {
-            _concurrencyLimiter.Release();
+            finally
+            {
+                _concurrencyLimiter.Release();
+            }
+
+            // Back-off happens without holding a concurrency slot so other handlers can run meanwhile.
+            await Task.Delay(delay, cancellationToken);
         }
     }
 
