@@ -181,7 +181,7 @@ public sealed class EventBus : IEventBus
             await _messageRepository.AddAsync(message, cancellationToken);
 
             List<Subscription> applicableSubscriptions = new List<Subscription>();
-            HashSet<string> invokedHandlerNames = new HashSet<string>();
+            HashSet<string> invokedSubscriptionIds = new HashSet<string>();
 
             Type? currentEventType = eventType;
             while (currentEventType != null && currentEventType != typeof(object))
@@ -190,13 +190,12 @@ public sealed class EventBus : IEventBus
                 {
                     if (_subscriptions.TryGetValue(currentEventType.FullName ?? currentEventType.Name, out var subs))
                     {
-                        foreach (var sub in subs.Where(s => s.IsActive).OrderByDescending(s => s.Priority))
+                        foreach (var sub in subs.Where(s => s.IsActive))
                         {
-                            // Add if not already added to avoid duplicate invocation for the same handler instance
-                            if (!invokedHandlerNames.Contains(sub.HandlerName))
+                            // Deduplicate by subscription identity, not by handler name: distinct subscriptions may share a name.
+                            if (invokedSubscriptionIds.Add(sub.Id))
                             {
                                 applicableSubscriptions.Add(sub);
-                                invokedHandlerNames.Add(sub.HandlerName);
                             }
                         }
                     }
@@ -211,17 +210,20 @@ public sealed class EventBus : IEventBus
                 {
                     if (_subscriptions.TryGetValue(iface.FullName ?? iface.Name, out var subs))
                     {
-                        foreach (var sub in subs.Where(s => s.IsActive).OrderByDescending(s => s.Priority))
+                        foreach (var sub in subs.Where(s => s.IsActive))
                         {
-                            if (!invokedHandlerNames.Contains(sub.HandlerName))
+                            if (invokedSubscriptionIds.Add(sub.Id))
                             {
                                 applicableSubscriptions.Add(sub);
-                                invokedHandlerNames.Add(sub.HandlerName);
                             }
                         }
                     }
                 }
             }
+
+            // Priority applies across all lookup keys (concrete type, base types, interfaces).
+            // OrderByDescending is stable, so equal priorities keep the concrete-to-base-to-interface order.
+            applicableSubscriptions = applicableSubscriptions.OrderByDescending(s => s.Priority).ToList();
 
             if (applicableSubscriptions.Count == 0)
             {
@@ -236,7 +238,7 @@ public sealed class EventBus : IEventBus
                         eventTypeName,
                         payload,
                         new NoHandlersRegisteredException(eventTypeName),
-                        correlationId,
+                        message.CorrelationId,
                         NoHandlersDeadLetterReason,
                         cancellationToken);
                 }
@@ -246,7 +248,7 @@ public sealed class EventBus : IEventBus
 
             // Construct the EventContext for the middleware pipeline
             var eventContext = new Middleware.EventMiddlewareContext(
-                @event, eventType, correlationId, message, cancellationToken);
+                @event, eventType, message.CorrelationId, message, cancellationToken);
 
             // Create the terminal delegate (actual handler invocation logic)
             EventMiddlewareDelegate terminalDelegate = async ctx =>
@@ -296,6 +298,11 @@ public sealed class EventBus : IEventBus
                 result.FailedHandlers);
 
             return result;
+        }
+        catch (NoHandlersRegisteredException)
+        {
+            // Raised deliberately when ThrowOnNoHandlers is set; must not be converted into a failed result.
+            throw;
         }
         catch (Exception ex)
         {

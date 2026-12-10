@@ -8,6 +8,7 @@
 using Xunit;
 using DotnetEventBus.Services;
 using DotnetEventBus.Configuration;
+using DotnetEventBus.Exceptions;
 using DotnetEventBus.Models;
 using DotnetEventBus.Handlers;
 using Microsoft.Extensions.DependencyInjection;
@@ -253,4 +254,103 @@ public sealed class EventBusTests
         Assert.True(options.AllowParallelHandling);
         Assert.Equal(3, options.MaxRetryAttempts);
     }
+
+    [Fact]
+    public async Task PublishAsync_WithHigherPriorityInterfaceHandler_ShouldRunBeforeConcreteTypeHandler()
+    {
+        // Arrange
+        var sequentialBus = CreateSequentialBus(new EventBusOptions { AllowParallelHandling = false });
+        var executionOrder = new List<string>();
+
+        sequentialBus.Subscribe<PriorityEvent>(
+            (e, ct) =>
+            {
+                executionOrder.Add("ConcreteLow");
+                return Task.CompletedTask;
+            },
+            handlerName: "ConcreteLow",
+            priority: 0);
+
+        sequentialBus.Subscribe<IPriorityEvent>(
+            (e, ct) =>
+            {
+                executionOrder.Add("InterfaceHigh");
+                return Task.CompletedTask;
+            },
+            handlerName: "InterfaceHigh",
+            priority: 100);
+
+        // Act
+        var result = await sequentialBus.PublishAsync(new PriorityEvent { Data = "test" });
+
+        // Assert
+        Assert.True(result.Success);
+        Assert.Equal(new[] { "InterfaceHigh", "ConcreteLow" }, executionOrder);
+    }
+
+    [Fact]
+    public async Task PublishAsync_WithSameHandlerNameOnDistinctSubscriptions_ShouldInvokeEachSubscription()
+    {
+        // Arrange
+        var invocations = 0;
+
+        _eventBus.Subscribe<TestEvent>(
+            (e, ct) =>
+            {
+                invocations++;
+                return Task.CompletedTask;
+            },
+            handlerName: "SharedName");
+
+        _eventBus.Subscribe<TestEvent>(
+            (e, ct) =>
+            {
+                invocations++;
+                return Task.CompletedTask;
+            },
+            handlerName: "SharedName");
+
+        // Act
+        var result = await _eventBus.PublishAsync(new TestEvent { Data = "test", Value = 1 });
+
+        // Assert
+        Assert.Equal(2, invocations);
+        Assert.Equal(2, result.HandlersInvoked);
+    }
+
+    [Fact]
+    public async Task PublishAsync_WithThrowOnNoHandlersAndNoThrowOnHandlerFailure_ShouldThrowNoHandlersRegistered()
+    {
+        // Arrange
+        var bus = CreateSequentialBus(new EventBusOptions
+        {
+            ThrowOnNoHandlers = true,
+            ThrowOnHandlerFailure = false
+        });
+
+        // Act & Assert
+        await Assert.ThrowsAsync<NoHandlersRegisteredException>(
+            () => bus.PublishAsync(new TestEvent { Data = "test", Value = 1 }));
+    }
+
+    private static IEventBus CreateSequentialBus(EventBusOptions options)
+    {
+        var provider = new ServiceCollection().BuildServiceProvider();
+        return new EventBus(options: options, serviceProvider: provider);
+    }
+}
+
+/// <summary>
+/// Interface used to verify that handlers registered for an implemented interface participate in priority ordering.
+/// </summary>
+public interface IPriorityEvent
+{
+}
+
+/// <summary>
+/// Concrete event implementing <see cref="IPriorityEvent"/>.
+/// </summary>
+public sealed class PriorityEvent : IPriorityEvent
+{
+    public string Data { get; set; } = string.Empty;
 }
