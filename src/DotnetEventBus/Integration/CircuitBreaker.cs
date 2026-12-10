@@ -22,6 +22,7 @@ public sealed class CircuitBreaker
 
     private CircuitBreakerState _state = CircuitBreakerState.Closed;
     private int _failureCount = 0;
+    private bool _probeInFlight = false;
     private DateTime _lastFailureTime = DateTime.MinValue;
     private readonly int _failureThreshold;
     private readonly TimeSpan _timeout;
@@ -62,27 +63,7 @@ public sealed class CircuitBreaker
     {
         ArgumentNullException.ThrowIfNull(operation);
 
-        lock (_lock)
-        {
-            CheckStateTransition();
-
-            if (_state == CircuitBreakerState.Open)
-            {
-                throw new CircuitBreakerOpenException(OpenMessage);
-            }
-        }
-
-        try
-        {
-            var result = await operation();
-            RecordSuccess();
-            return result;
-        }
-        catch (Exception)
-        {
-            RecordFailure();
-            throw;
-        }
+        return await ExecuteCoreAsync(operation);
     }
 
     /// <summary>
@@ -92,25 +73,52 @@ public sealed class CircuitBreaker
     {
         ArgumentNullException.ThrowIfNull(operation);
 
+        await ExecuteCoreAsync<bool>(async () =>
+        {
+            await operation();
+            return true;
+        });
+    }
+
+    private async Task<T> ExecuteCoreAsync<T>(Func<Task<T>> operation)
+    {
+        var isProbe = AdmitCall();
+
+        // The operation is invoked inside the try so a synchronous throw releases the probe too.
+        try
+        {
+            var result = await operation();
+            RecordSuccess(isProbe);
+            return result;
+        }
+        catch (Exception)
+        {
+            RecordFailure(isProbe);
+            throw;
+        }
+    }
+
+    // Returns true when the caller is the single HalfOpen probe. Other callers are rejected
+    // while a probe is in flight, so a recovering dependency sees one request, not a burst.
+    private bool AdmitCall()
+    {
         lock (_lock)
         {
             CheckStateTransition();
 
-            if (_state == CircuitBreakerState.Open)
+            if (_state == CircuitBreakerState.Open ||
+                (_state == CircuitBreakerState.HalfOpen && _probeInFlight))
             {
                 throw new CircuitBreakerOpenException(OpenMessage);
             }
-        }
 
-        try
-        {
-            await operation();
-            RecordSuccess();
-        }
-        catch (Exception)
-        {
-            RecordFailure();
-            throw;
+            if (_state == CircuitBreakerState.HalfOpen)
+            {
+                _probeInFlight = true;
+                return true;
+            }
+
+            return false;
         }
     }
 
@@ -127,11 +135,16 @@ public sealed class CircuitBreaker
         }
     }
 
-    private void RecordSuccess()
+    private void RecordSuccess(bool isProbe)
     {
         lock (_lock)
         {
             _failureCount = 0;
+
+            if (isProbe)
+            {
+                _probeInFlight = false;
+            }
 
             if (_state == CircuitBreakerState.HalfOpen)
             {
@@ -140,12 +153,17 @@ public sealed class CircuitBreaker
         }
     }
 
-    private void RecordFailure()
+    private void RecordFailure(bool isProbe)
     {
         lock (_lock)
         {
             _failureCount++;
             _lastFailureTime = DateTime.UtcNow;
+
+            if (isProbe)
+            {
+                _probeInFlight = false;
+            }
 
             // A half-open probe exists to test recovery with a single request; if it fails,
             // the service is still down and the circuit must reopen immediately rather than
@@ -167,6 +185,7 @@ public sealed class CircuitBreaker
         {
             _state = CircuitBreakerState.Closed;
             _failureCount = 0;
+            _probeInFlight = false;
         }
     }
 }

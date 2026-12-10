@@ -329,4 +329,88 @@ public sealed class CircuitBreakerTests
         // Circuit should reopen after failure in half-open state
         breaker.State.Should().Be(CircuitBreakerState.Open);
     }
+
+    /// <summary>
+    /// Tests that while a HalfOpen probe is in flight, a concurrent call is rejected without running,
+    /// and that the circuit closes once the probe succeeds.
+    /// </summary>
+    /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteAsync_InHalfOpen_AdmitsOnlyOneProbe()
+    {
+        // Arrange
+        var breaker = new CircuitBreaker(failureThreshold: 2, timeout: TimeSpan.FromMilliseconds(100));
+        for (int i = 0; i < 2; i++)
+        {
+            var act = () => breaker.ExecuteAsync(async () =>
+            {
+                throw new TimeoutException("Failure");
+            });
+            await act.Should().ThrowAsync<TimeoutException>();
+        }
+
+        await Task.Delay(150);
+
+        var probeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseProbe = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var executionCount = 0;
+
+        // Act - first caller becomes the probe and blocks
+        var probe = breaker.ExecuteAsync(async () =>
+        {
+            Interlocked.Increment(ref executionCount);
+            probeStarted.SetResult();
+            return await releaseProbe.Task;
+        });
+        await probeStarted.Task;
+
+        // Second concurrent caller must be rejected without running its operation
+        var concurrent = () => breaker.ExecuteAsync(async () =>
+        {
+            Interlocked.Increment(ref executionCount);
+            return "should not execute";
+        });
+
+        // Assert
+        await concurrent.Should().ThrowAsync<CircuitBreakerOpenException>();
+        executionCount.Should().Be(1);
+        breaker.State.Should().Be(CircuitBreakerState.HalfOpen);
+
+        // Probe succeeds -> circuit closes
+        releaseProbe.SetResult("probe ok");
+        (await probe).Should().Be("probe ok");
+        breaker.State.Should().Be(CircuitBreakerState.Closed);
+    }
+
+    /// <summary>
+    /// Tests that a synchronous exception thrown by the probe operation reopens the circuit and releases the
+    /// probe slot, so the next HalfOpen caller is admitted again after the timeout.
+    /// </summary>
+    /// <returns>A <see cref="Task"/> representing the asynchronous operation.</returns>
+    [Fact]
+    public async Task ExecuteAsync_SyncThrowInProbe_ReleasesProbeSlot()
+    {
+        // Arrange
+        var breaker = new CircuitBreaker(failureThreshold: 1, timeout: TimeSpan.FromMilliseconds(100));
+        var openAct = () => breaker.ExecuteAsync(async () =>
+        {
+            throw new TimeoutException("Failure");
+        });
+        await openAct.Should().ThrowAsync<TimeoutException>();
+
+        await Task.Delay(150);
+
+        // Act - probe throws synchronously before returning a task
+        var probeAct = () => breaker.ExecuteAsync<string>(() => throw new InvalidOperationException("sync"));
+        await probeAct.Should().ThrowAsync<InvalidOperationException>();
+        breaker.State.Should().Be(CircuitBreakerState.Open);
+
+        await Task.Delay(150);
+
+        var result = await breaker.ExecuteAsync(async () => "recovered");
+
+        // Assert
+        result.Should().Be("recovered");
+        breaker.State.Should().Be(CircuitBreakerState.Closed);
+    }
 }
