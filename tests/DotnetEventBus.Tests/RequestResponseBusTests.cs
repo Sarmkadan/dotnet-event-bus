@@ -1,6 +1,7 @@
 #nullable enable
 
 using System;
+using System.Threading;
 using System.Threading.Tasks;
 using DotnetEventBus.Advanced;
 using FluentAssertions;
@@ -102,6 +103,110 @@ public sealed class RequestResponseBusTests
         var act = () => bus.CancelAllRequests();
 
         act.Should().NotThrow();
+        bus.GetPendingRequestCount().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task RequestAsync_WhenTimedOut_ShouldAlwaysThrowTimeoutExceptionNotTaskCanceled()
+    {
+        // Timeout and linked-token callbacks both run when the timeout source fires. The outcome must be
+        // TimeoutException on every run, so repeat the race to catch callback-order flakiness.
+        for (var i = 0; i < 50; i++)
+        {
+            var bus = new RequestResponseBus(defaultTimeout: TimeSpan.FromMinutes(5));
+
+            var act = () => bus.RequestAsync<Ping, Pong>("ping", new Ping("slow"), TimeSpan.FromMilliseconds(1));
+
+            await act.Should().ThrowAsync<TimeoutException>();
+            bus.GetPendingRequestCount().Should().Be(0);
+        }
+    }
+
+    [Fact]
+    public async Task RequestAsync_WhenCallerCancels_ShouldThrowOperationCanceledException()
+    {
+        var bus = new RequestResponseBus(defaultTimeout: TimeSpan.FromMinutes(5));
+        using var cts = new CancellationTokenSource();
+
+        var responseTask = bus.RequestAsync<Ping, Pong>("ping", new Ping("wait"), cancellationToken: cts.Token);
+        cts.Cancel();
+
+        var act = () => responseTask;
+
+        await act.Should().ThrowAsync<OperationCanceledException>();
+        bus.GetPendingRequestCount().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task SendResponse_AfterTimeout_ShouldReturnFalseAndLeaveNoPendingRequest()
+    {
+        string? requestId = null;
+        var bus = new RequestResponseBus((_, message) =>
+        {
+            requestId = message.RequestId;
+            return Task.CompletedTask;
+        }, TimeSpan.FromMinutes(5));
+
+        var act = () => bus.RequestAsync<Ping, Pong>("ping", new Ping("late"), TimeSpan.FromMilliseconds(10));
+
+        await act.Should().ThrowAsync<TimeoutException>();
+        requestId.Should().NotBeNull();
+        bus.SendResponse(requestId!, new Pong("late")).Should().BeFalse();
+        bus.GetPendingRequestCount().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task SendResponse_WithWrongResponseType_ShouldCompleteRequestWithNull()
+    {
+        // Deliberate pin: RequestAsync converts the stored response with `as`, so a response of the wrong
+        // type completes the request with null instead of throwing an InvalidCastException.
+        string? requestId = null;
+        var bus = new RequestResponseBus((_, message) =>
+        {
+            requestId = message.RequestId;
+            return Task.CompletedTask;
+        }, TimeSpan.FromMinutes(5));
+
+        var responseTask = bus.RequestAsync<Ping, Pong>("ping", new Ping("typed"));
+
+        bus.SendResponse(requestId!, new Ping("wrong type")).Should().BeTrue();
+
+        var response = await responseTask;
+        response.Should().BeNull();
+        bus.GetPendingRequestCount().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task CancelAllRequests_ShouldFaultEveryInFlightRequestWithOperationCanceledException()
+    {
+        var bus = new RequestResponseBus(defaultTimeout: TimeSpan.FromMinutes(5));
+        var first = bus.RequestAsync<Ping, Pong>("ping", new Ping("a"));
+        var second = bus.RequestAsync<Ping, Pong>("ping", new Ping("b"));
+        bus.GetPendingRequestCount().Should().Be(2);
+
+        bus.CancelAllRequests("shutdown");
+
+        var firstAct = () => first;
+        var secondAct = () => second;
+
+        var firstEx = await firstAct.Should().ThrowAsync<OperationCanceledException>();
+        firstEx.WithMessage("shutdown");
+        var secondEx = await secondAct.Should().ThrowAsync<OperationCanceledException>();
+        secondEx.WithMessage("shutdown");
+        bus.GetPendingRequestCount().Should().Be(0);
+    }
+
+    [Fact]
+    public async Task RequestAsync_WhenPublisherThrows_ShouldPropagateExceptionAndLeaveNoPendingRequest()
+    {
+        var bus = new RequestResponseBus(
+            (_, _) => throw new InvalidOperationException("transport down"),
+            TimeSpan.FromMinutes(5));
+
+        var act = () => bus.RequestAsync<Ping, Pong>("ping", new Ping("x"));
+
+        var ex = await act.Should().ThrowAsync<InvalidOperationException>();
+        ex.WithMessage("transport down");
         bus.GetPendingRequestCount().Should().Be(0);
     }
 
