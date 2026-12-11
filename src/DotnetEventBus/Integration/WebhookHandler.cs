@@ -26,11 +26,21 @@ public sealed class WebhookHandler
     private readonly List<WebhookSubscription> _subscriptions = [];
     private readonly string? _signingSecret;
     private readonly ILogger<WebhookHandler>? _logger;
+    private readonly HttpMessageHandler? _messageHandler;
 
     public WebhookHandler(string? signingSecret = null, ILogger<WebhookHandler>? logger = null)
     {
         _signingSecret = signingSecret;
         _logger = logger;
+    }
+
+    /// <summary>
+    /// Creates a handler whose deliveries go through <paramref name="messageHandler"/> instead of a new HttpClientHandler.
+    /// The handler is disposed after each delivery attempt, because the HttpClient wrapping it owns it.
+    /// </summary>
+    internal WebhookHandler(HttpMessageHandler messageHandler) : this()
+    {
+        _messageHandler = messageHandler;
     }
 
     /// <summary>
@@ -208,7 +218,7 @@ public sealed class WebhookHandler
     {
         ValidateUrl(subscription.Url);
 
-        using var handler = new HttpClientHandler { AllowAutoRedirect = false };
+        using var handler = _messageHandler ?? new HttpClientHandler { AllowAutoRedirect = false };
         using var httpClient = new HttpClient(handler);
 
         // Add custom headers

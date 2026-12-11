@@ -1,8 +1,12 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Security.Cryptography;
 using System.Text;
+using System.Threading;
+using System.Threading.Tasks;
 using DotnetEventBus.Integration;
 using FluentAssertions;
 using Microsoft.Extensions.Logging;
@@ -287,5 +291,110 @@ public class WebhookHandlerTests
 
         // Assert
         result.Should().BeFalse();
+    }
+
+    [Fact]
+    public async Task DeliverEventAsync_ShouldMakeSingleCallAndThrow_WhenClientReturns400()
+    {
+        // Arrange
+        var subscription = CreateSubscription();
+        var stub = ScriptedHandler.Respond(HttpStatusCode.BadRequest);
+        var handler = new WebhookHandler(stub);
+
+        // Act
+        var act = () => handler.DeliverEventAsync(subscription, new { OrderId = 42 }, "order.created");
+
+        // Assert
+        await act.Should().ThrowAsync<HandlerInvocationException>();
+        stub.CallCount.Should().Be(1);
+        subscription.LastDeliveryStatusCode.Should().Be(400);
+        subscription.LastError.Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task DeliverEventAsync_ShouldRetryTwiceAndSucceed_WhenTwoServiceUnavailableThenOk()
+    {
+        // Arrange
+        var subscription = CreateSubscription();
+        var stub = ScriptedHandler.Respond(
+            HttpStatusCode.ServiceUnavailable,
+            HttpStatusCode.ServiceUnavailable,
+            HttpStatusCode.OK);
+        var handler = new WebhookHandler(stub);
+
+        // Act
+        var result = await handler.DeliverEventAsync(subscription, new { OrderId = 42 }, "order.created");
+
+        // Assert
+        result.Success.Should().BeTrue();
+        stub.CallCount.Should().Be(3);
+        subscription.LastDeliveryStatus.Should().Be("Success");
+        subscription.LastDeliveryStatusCode.Should().Be(200);
+        subscription.LastError.Should().BeNull();
+    }
+
+    [Fact]
+    public async Task DeliverEventAsync_ShouldMakeMaxRetryAttemptsPlusOneCallsAndSetLastError_WhenServerKeepsFailing()
+    {
+        // Arrange
+        var subscription = CreateSubscription(maxRetryAttempts: 3);
+        var stub = ScriptedHandler.Respond(HttpStatusCode.InternalServerError);
+        var handler = new WebhookHandler(stub);
+
+        // Act
+        var act = () => handler.DeliverEventAsync(subscription, new { OrderId = 42 }, "order.created");
+
+        // Assert
+        await act.Should().ThrowAsync<HandlerInvocationException>()
+            .Where(e => e.RetryAttempts == 3);
+        stub.CallCount.Should().Be(4); // initial attempt + 3 retries
+        subscription.LastDeliveryStatusCode.Should().Be(500);
+        subscription.LastError.Should().NotBeNullOrEmpty();
+    }
+
+    [Fact]
+    public async Task DeliverEventAsync_ShouldSendSubscriptionHeadersAndEventType()
+    {
+        // Arrange
+        var subscription = CreateSubscription();
+        subscription.Headers["X-Api-Key"] = "test-api-key";
+        var stub = ScriptedHandler.Respond(HttpStatusCode.OK);
+        var handler = new WebhookHandler(stub);
+
+        // Act
+        await handler.DeliverEventAsync(subscription, new { OrderId = 42 }, "order.created");
+
+        // Assert
+        var request = stub.Requests.Should().ContainSingle().Subject;
+        request.Headers.GetValues("X-Api-Key").Should().ContainSingle().Which.Should().Be("test-api-key");
+        request.Headers.GetValues("X-Event-Type").Should().ContainSingle().Which.Should().Be("order.created");
+    }
+
+    private static WebhookSubscription CreateSubscription(int maxRetryAttempts = 3) => new()
+    {
+        Url = "https://example.com/webhook",
+        EventTypes = new List<string> { "order.created" },
+        MaxRetryAttempts = maxRetryAttempts,
+        InitialRetryDelay = TimeSpan.FromMilliseconds(1),
+        UseJitter = false
+    };
+
+    /// <summary>
+    /// Records every outgoing request and answers with the scripted status codes in order; the last one repeats.
+    /// </summary>
+    private sealed class ScriptedHandler(IReadOnlyList<HttpStatusCode> statuses) : HttpMessageHandler
+    {
+        public List<HttpRequestMessage> Requests { get; } = new();
+
+        public int CallCount => Requests.Count;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            Requests.Add(request);
+            var status = statuses[Math.Min(Requests.Count - 1, statuses.Count - 1)];
+            return Task.FromResult(new HttpResponseMessage(status) { Content = new StringContent("response body") });
+        }
+
+        public static ScriptedHandler Respond(params HttpStatusCode[] statuses) => new(statuses);
     }
 }
