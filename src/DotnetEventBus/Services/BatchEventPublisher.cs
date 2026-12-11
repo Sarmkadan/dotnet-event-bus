@@ -8,6 +8,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using DotnetEventBus.Models;
 using Microsoft.Extensions.Logging;
@@ -17,6 +18,8 @@ namespace DotnetEventBus.Services;
 /// <summary>
 /// Publishes events in batches for improved throughput.
 /// Collects events and flushes them according to size or time triggers.
+/// A background timer flushes buffered events once the flush interval has elapsed since the last flush,
+/// even when no further events arrive. Dispose the publisher to stop the timer and deliver remaining events.
 /// Why: Reduces per-event overhead and improves system throughput significantly.
 ///
 /// Error handling semantics:
@@ -27,14 +30,24 @@ namespace DotnetEventBus.Services;
 /// - Failed events are NOT automatically moved to a dead letter queue by this class;
 ///   inspect <see cref="BatchPublishResult.FailedEvents"/> and handle them explicitly.
 /// </summary>
-public sealed class BatchEventPublisher
+public sealed class BatchEventPublisher : IAsyncDisposable
 {
+    // Upper bound on the timer period so PeriodicTimer accepts very long flush intervals.
+    // Each tick re-checks the elapsed time, so a shorter period never flushes early.
+    private static readonly TimeSpan MaxTimerPeriod = TimeSpan.FromMinutes(1);
+
     private readonly ILogger<BatchEventPublisher> _logger;
     private readonly List<EventEnvelope> _buffer = [];
     private readonly int _batchSize;
     private readonly TimeSpan _flushInterval;
     private DateTime _lastFlushTime = DateTime.UtcNow;
     private readonly object _lock = new();
+    private readonly SemaphoreSlim _flushSemaphore = new(1, 1);
+    private readonly PeriodicTimer? _flushTimer;
+    private readonly CancellationTokenSource? _timerCts;
+    private readonly Task _timerTask = Task.CompletedTask;
+    private int _disposed;
+    private int _noHandlerLogged;
     private Func<EventBatch, Task>? _flushHandler;
     private Func<EventEnvelope, Task<EventBatchItemResult>>? _perEventHandler;
 
@@ -50,6 +63,14 @@ public sealed class BatchEventPublisher
 
         _batchSize = batchSize;
         _flushInterval = flushInterval ?? TimeSpan.FromSeconds(10);
+
+        // A zero or negative interval flushes on every add, so no timer is needed.
+        if (_flushInterval > TimeSpan.Zero)
+        {
+            _flushTimer = new PeriodicTimer(_flushInterval < MaxTimerPeriod ? _flushInterval : MaxTimerPeriod);
+            _timerCts = new CancellationTokenSource();
+            _timerTask = RunFlushTimerAsync(_flushTimer, _timerCts.Token);
+        }
     }
 
     /// <summary>
@@ -92,32 +113,25 @@ public sealed class BatchEventPublisher
             return false;
         }
 
-        EventBatch? batchToFlush = null;
+        bool shouldFlush;
 
         lock (_lock)
         {
             _buffer.Add(envelope);
 
             // Check if we should flush
-            bool shouldFlush = _buffer.Count >= _batchSize ||
-                              (DateTime.UtcNow - _lastFlushTime) >= _flushInterval;
-
-            if (shouldFlush && _buffer.Count > 0)
-            {
-                batchToFlush = new EventBatch { Events = new List<EventEnvelope>(_buffer) };
-                _buffer.Clear();
-                _lastFlushTime = DateTime.UtcNow;
-            }
+            shouldFlush = _buffer.Count >= _batchSize ||
+                          (DateTime.UtcNow - _lastFlushTime) >= _flushInterval;
         }
 
-        if (batchToFlush is not null)
+        if (shouldFlush)
         {
             // Flushed inline (outside the lock) rather than fire-and-forget: a detached
             // Task.Run left callers with no way to observe completion or failure, so
             // AddEventAsync could return before the flush handler ran (or ever finished),
             // and any exception it threw became an unobserved task exception instead of
             // propagating to the caller.
-            await FlushBatchAsync(batchToFlush);
+            await FlushBufferAsync();
         }
 
         return true;
@@ -143,25 +157,29 @@ public sealed class BatchEventPublisher
 
     /// <summary>
     /// Flushes all buffered events immediately.
+    /// Events stay buffered if no flush handler is configured. Waits for any flush already in progress.
     /// </summary>
-    public async Task FlushAsync()
+    public Task FlushAsync() => FlushBufferAsync();
+
+    /// <summary>
+    /// Stops the background flush timer and flushes any events still buffered.
+    /// Events are not dropped when no flush handler is configured; they remain buffered.
+    /// Exceptions thrown by the flush handler propagate to the caller. Safe to call more than once.
+    /// </summary>
+    public async ValueTask DisposeAsync()
     {
-        EventBatch? batch = null;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
 
-        lock (_lock)
+        if (_timerCts is not null)
         {
-            if (_buffer.Count > 0)
-            {
-                batch = new EventBatch { Events = new List<EventEnvelope>(_buffer) };
-                _buffer.Clear();
-                _lastFlushTime = DateTime.UtcNow;
-            }
+            _timerCts.Cancel();
+            await _timerTask;
+            _flushTimer!.Dispose();
+            _timerCts.Dispose();
         }
 
-        if (batch is not null)
-        {
-            await FlushBatchAsync(batch);
-        }
+        await FlushAsync();
     }
 
     /// <summary>
@@ -197,6 +215,72 @@ public sealed class BatchEventPublisher
         return $"BatchEventPublisher {{ BufferedEventCount = {stats.BufferedEventCount}, BufferedEventSize = {stats.BufferedEventSize}, LastFlushTime = {stats.LastFlushTime} }}";
     }
 
+    /// <summary>
+    /// Flushes the buffer under <see cref="_flushSemaphore"/> so flushes never overlap and keep their order.
+    /// When <paramref name="onlyWhenIntervalElapsed"/> is true, flushes only if the interval has passed since the last flush.
+    /// </summary>
+    private async Task FlushBufferAsync(bool onlyWhenIntervalElapsed = false)
+    {
+        await _flushSemaphore.WaitAsync();
+        try
+        {
+            bool due;
+            lock (_lock)
+            {
+                due = _buffer.Count > 0 &&
+                      (!onlyWhenIntervalElapsed || (DateTime.UtcNow - _lastFlushTime) >= _flushInterval);
+            }
+
+            if (!due)
+                return;
+
+            if (_flushHandler is null && _perEventHandler is null)
+            {
+                // Keep the events buffered so they are delivered once a handler is set. Log once, not on every tick.
+                if (Interlocked.Exchange(ref _noHandlerLogged, 1) == 0)
+                    _logger.LogWarning("No flush handler configured for batch publisher; events stay buffered until one is set");
+                return;
+            }
+
+            EventBatch batch;
+            lock (_lock)
+            {
+                batch = new EventBatch { Events = new List<EventEnvelope>(_buffer) };
+                _buffer.Clear();
+                _lastFlushTime = DateTime.UtcNow;
+            }
+
+            await FlushBatchAsync(batch);
+        }
+        finally
+        {
+            _flushSemaphore.Release();
+        }
+    }
+
+    private async Task RunFlushTimerAsync(PeriodicTimer timer, CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (await timer.WaitForNextTickAsync(cancellationToken))
+            {
+                try
+                {
+                    await FlushBufferAsync(onlyWhenIntervalElapsed: true);
+                }
+                catch (Exception ex)
+                {
+                    // Keep the timer running so later ticks can still flush.
+                    _logger.LogError(ex, "Timer-triggered batch flush failed");
+                }
+            }
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Stopped by DisposeAsync.
+        }
+    }
+
     private async Task FlushBatchAsync(EventBatch batch)
     {
         if (_perEventHandler is not null)
@@ -205,16 +289,10 @@ public sealed class BatchEventPublisher
             return;
         }
 
-        if (_flushHandler is null)
-        {
-            _logger.LogWarning("No flush handler configured for batch publisher");
-            return;
-        }
-
         try
         {
             _logger.LogInformation("Flushing batch with {Count} events", batch.Events.Count);
-            await _flushHandler(batch);
+            await _flushHandler!(batch);
             _logger.LogInformation("Batch flush completed successfully");
         }
         catch (Exception ex)

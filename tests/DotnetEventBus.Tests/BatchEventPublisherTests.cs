@@ -269,4 +269,99 @@ public sealed class BatchEventPublisherTests
         var result = await publisher.AddEventAsync(envelope);
         result.Should().BeTrue();
     }
+
+    [Fact]
+    /// <summary>
+    /// Tests that the background timer flushes a single buffered event once the interval has elapsed, without any further <see cref="BatchEventPublisher.AddEventAsync"/> call.
+    /// </summary>
+    public async Task Timer_WithShortInterval_FlushesSingleEventWithoutFurtherAdds()
+    {
+        // Arrange
+        await using var publisher = new BatchEventPublisher(_mockLogger.Object, batchSize: 100, flushInterval: TimeSpan.FromMilliseconds(100));
+        var flushed = new TaskCompletionSource<EventBatch>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        publisher.SetFlushHandler(batch =>
+        {
+            flushed.TrySetResult(batch);
+            return Task.CompletedTask;
+        });
+
+        // Act
+        await publisher.AddEventAsync(new EventEnvelope { EventType = "Event", Payload = "payload" });
+        var batch = await flushed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        // Assert
+        batch.Events.Should().HaveCount(1);
+        publisher.GetBufferSize().Should().Be(0);
+    }
+
+    [Fact]
+    /// <summary>
+    /// Tests that <see cref="BatchEventPublisher.DisposeAsync"/> delivers events that are still buffered and stops the timer.
+    /// </summary>
+    public async Task DisposeAsync_WithPendingEvents_FlushesBuffer()
+    {
+        // Arrange
+        var publisher = new BatchEventPublisher(_mockLogger.Object, batchSize: 100, flushInterval: TimeSpan.FromMinutes(10));
+        var flushedEvents = new List<EventEnvelope>();
+
+        publisher.SetFlushHandler(batch =>
+        {
+            flushedEvents.AddRange(batch.Events);
+            return Task.CompletedTask;
+        });
+
+        for (int i = 0; i < 3; i++)
+        {
+            await publisher.AddEventAsync(new EventEnvelope { EventType = "Event" + i, Payload = "payload" });
+        }
+
+        flushedEvents.Should().BeEmpty();
+
+        // Act
+        await publisher.DisposeAsync();
+
+        // Assert
+        flushedEvents.Should().HaveCount(3);
+        publisher.GetBufferSize().Should().Be(0);
+    }
+
+    [Fact]
+    /// <summary>
+    /// Tests that events added before a flush handler is set are kept buffered and delivered exactly once after the handler is set.
+    /// </summary>
+    public async Task SetFlushHandler_AfterEventsBuffered_DeliversThemOnce()
+    {
+        // Arrange
+        await using var publisher = new BatchEventPublisher(_mockLogger.Object, batchSize: 100, flushInterval: TimeSpan.FromMilliseconds(100));
+        var deliveries = new System.Collections.Concurrent.ConcurrentQueue<EventBatch>();
+        var delivered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        await publisher.AddEventAsync(new EventEnvelope { EventType = "Event1", Payload = "payload" });
+        await publisher.AddEventAsync(new EventEnvelope { EventType = "Event2", Payload = "payload" });
+
+        // Let the timer run several ticks with no handler configured.
+        await Task.Delay(300);
+        publisher.GetBufferSize().Should().Be(2);
+
+        // Act
+        publisher.SetFlushHandler(batch =>
+        {
+            deliveries.Enqueue(batch);
+            if (deliveries.Count == 1)
+            {
+                delivered.TrySetResult();
+            }
+            return Task.CompletedTask;
+        });
+
+        await delivered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Delay(300);
+
+        // Assert
+        deliveries.Should().ContainSingle();
+        deliveries.TryPeek(out var batchDelivered).Should().BeTrue();
+        batchDelivered!.Events.Select(e => e.EventType).Should().Equal("Event1", "Event2");
+        publisher.GetBufferSize().Should().Be(0);
+    }
 }
