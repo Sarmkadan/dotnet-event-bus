@@ -38,6 +38,13 @@ public sealed class EventMiddlewareContext
     public CancellationToken CancellationToken { get; }
 
     /// <summary>
+    /// Scoped service provider for this publish. Resolve per-operation services here, not from the bus's root provider.
+    /// Null when no middleware is configured, because no scope is created. The scope is disposed when the pipeline
+    /// returns, so do not keep a reference to this provider after <see cref="IEventBusMiddleware.InvokeAsync"/> completes.
+    /// </summary>
+    public IServiceProvider? ServiceProvider { get; internal set; }
+
+    /// <summary>
     /// Initializes a new instance of the <see cref="EventMiddlewareContext"/> class.
     /// </summary>
     public EventMiddlewareContext(

@@ -12,6 +12,7 @@ using DotnetEventBus.Configuration;
 using DotnetEventBus.Exceptions;
 using DotnetEventBus.Models;
 using DotnetEventBus.Handlers;
+using DotnetEventBus.Middleware;
 using DotnetEventBus.Repositories;
 using Microsoft.Extensions.DependencyInjection;
 
@@ -490,11 +491,108 @@ public sealed class EventBusTests
         Assert.Equal(new[] { "Flaky1", "Other", "Flaky2" }, log.ToArray());
     }
 
+    [Fact]
+    public async Task PublishAsync_ScopedMiddleware_ResolvesFreshInstancePerPublishAndDisposesIt()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddSingleton<ScopedMiddlewareTracker>();
+        services.AddScoped<ScopedTrackingMiddleware>();
+        services.AddEventBus(options => options.UseMiddleware<ScopedTrackingMiddleware>());
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var bus = provider.GetRequiredService<IEventBus>();
+        var tracker = provider.GetRequiredService<ScopedMiddlewareTracker>();
+        var handled = 0;
+
+        bus.Subscribe<TestEvent>((e, ct) =>
+        {
+            Interlocked.Increment(ref handled);
+            return Task.CompletedTask;
+        }, handlerName: "Counter");
+
+        // Act
+        var first = await bus.PublishAsync(new TestEvent());
+        var second = await bus.PublishAsync(new TestEvent());
+
+        // Assert
+        Assert.True(first.Success);
+        Assert.True(second.Success);
+        Assert.Equal(2, handled);
+        Assert.Equal(2, tracker.Instances.Count);
+        Assert.NotSame(tracker.Instances[0], tracker.Instances[1]);
+        Assert.All(tracker.Instances, instance => Assert.True(instance.Disposed));
+        Assert.All(tracker.Providers, p => Assert.NotSame(provider, p));
+    }
+
+    [Fact]
+    public async Task PublishAsync_NoMiddleware_PublishesSuccessfullyUnderValidatedScopes()
+    {
+        // Arrange
+        var services = new ServiceCollection();
+        services.AddEventBus();
+        using var provider = services.BuildServiceProvider(new ServiceProviderOptions { ValidateScopes = true });
+        var bus = provider.GetRequiredService<IEventBus>();
+        var handled = 0;
+
+        bus.Subscribe<TestEvent>((e, ct) =>
+        {
+            Interlocked.Increment(ref handled);
+            return Task.CompletedTask;
+        }, handlerName: "Counter");
+
+        // Act
+        var result = await bus.PublishAsync(new TestEvent());
+
+        // Assert
+        Assert.True(result.Success);
+        Assert.Equal(1, handled);
+    }
+
     private static IEventBus CreateSequentialBus(EventBusOptions options)
     {
         var provider = new ServiceCollection().BuildServiceProvider();
         return new EventBus(options: options, serviceProvider: provider);
     }
+}
+
+/// <summary>
+/// Records the scoped middleware instances and the service providers they were resolved with.
+/// </summary>
+public sealed class ScopedMiddlewareTracker
+{
+    public List<ScopedTrackingMiddleware> Instances { get; } = new();
+    public List<IServiceProvider> Providers { get; } = new();
+}
+
+/// <summary>
+/// Scoped middleware that reports its creation and disposal to <see cref="ScopedMiddlewareTracker"/>.
+/// </summary>
+public sealed class ScopedTrackingMiddleware : IEventBusMiddleware, IDisposable
+{
+    private readonly ScopedMiddlewareTracker _tracker;
+
+    public ScopedTrackingMiddleware(ScopedMiddlewareTracker tracker)
+    {
+        _tracker = tracker;
+        lock (tracker)
+        {
+            tracker.Instances.Add(this);
+        }
+    }
+
+    public bool Disposed { get; private set; }
+
+    public Task InvokeAsync(EventMiddlewareContext context, EventMiddlewareDelegate next)
+    {
+        lock (_tracker)
+        {
+            _tracker.Providers.Add(context.ServiceProvider!);
+        }
+
+        return next(context);
+    }
+
+    public void Dispose() => Disposed = true;
 }
 
 /// <summary>

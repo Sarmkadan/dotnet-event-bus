@@ -37,6 +37,7 @@ public sealed class EventBus : IEventBus
     private readonly IDeadLetterService _deadLetterService;
     private readonly IEventFormatter _eventFormatter;
     private readonly IServiceProvider _serviceProvider;
+    private readonly IServiceScopeFactory? _scopeFactory;
     private readonly SemaphoreSlim _concurrencyLimiter;
     private readonly Dictionary<string, List<Subscription>> _subscriptions = new();
     // One request handler per request type, stored as IRequestHandler<TRequest, TResponse> boxed as object.
@@ -85,6 +86,8 @@ public sealed class EventBus : IEventBus
         _deadLetterService = deadLetterService ?? new DeadLetterService(_deadLetterRepository, this);
         _eventFormatter = eventFormatter ?? new Formatters.JsonEventFormatter();
         _serviceProvider = serviceProvider ?? throw new ArgumentNullException(nameof(serviceProvider));
+        // Null when the provider is not a DI container; middleware then resolves from the provider as given.
+        _scopeFactory = _serviceProvider.GetService<IServiceScopeFactory>();
         _concurrencyLimiter = new SemaphoreSlim(_options.MaxConcurrentHandlers);
 
         foreach (var knownEventType in _options.KnownEventTypes)
@@ -272,28 +275,7 @@ public sealed class EventBus : IEventBus
                 }
             };
 
-            // Build the middleware pipeline
-            EventMiddlewareDelegate pipeline = terminalDelegate;
-            // Reverse to build from inside out
-            foreach (var middlewareType in Enumerable.Reverse(_options.MiddlewareTypes))
-            {
-                var middlewareInstance =
-                    _serviceProvider.GetRequiredService(middlewareType) as Middleware.IEventBusMiddleware;
-                if (middlewareInstance is null)
-                {
-                    _logger?.LogError(
-                        "Middleware type {MiddlewareType} could not be resolved or is not an IEventBusMiddleware.",
-                        middlewareType.FullName);
-                    throw new InvalidOperationException(
-                        $"Middleware type {middlewareType.FullName} is not registered or does not implement IEventBusMiddleware.");
-                }
-
-                var currentNext = pipeline;
-                pipeline = async ctx => await middlewareInstance.InvokeAsync(ctx, currentNext);
-            }
-
-            // Execute the pipeline
-            await pipeline(eventContext);
+            await ExecuteMiddlewarePipelineAsync(eventContext, terminalDelegate);
 
             result.ElapsedTime = DateTime.UtcNow.Subtract(startTime);
             result.Success = result.FailedHandlers == 0;
@@ -319,6 +301,60 @@ public sealed class EventBus : IEventBus
 
             return PublishResult.CreateFailed(message.MessageId, ex);
         }
+    }
+
+    /// <summary>
+    /// Runs the configured middleware around <paramref name="terminalDelegate"/>. When middleware is configured, a
+    /// service scope is created for this publish, middleware is resolved from it, and the scope is disposed once the
+    /// pipeline completes, including on failure. Without middleware no scope is created.
+    /// </summary>
+    private async Task ExecuteMiddlewarePipelineAsync(
+        Middleware.EventMiddlewareContext eventContext,
+        EventMiddlewareDelegate terminalDelegate)
+    {
+        if (_options.MiddlewareTypes.Count == 0)
+        {
+            await terminalDelegate(eventContext);
+            return;
+        }
+
+        if (_scopeFactory is null)
+        {
+            eventContext.ServiceProvider = _serviceProvider;
+            await BuildPipeline(_serviceProvider, terminalDelegate)(eventContext);
+            return;
+        }
+
+        await using var scope = _scopeFactory.CreateAsyncScope();
+        eventContext.ServiceProvider = scope.ServiceProvider;
+        await BuildPipeline(scope.ServiceProvider, terminalDelegate)(eventContext);
+    }
+
+    /// <summary>
+    /// Composes the configured middleware, resolved from <paramref name="provider"/>, in front of <paramref name="terminalDelegate"/>.
+    /// </summary>
+    /// <exception cref="InvalidOperationException">Thrown when a configured middleware type cannot be resolved.</exception>
+    private EventMiddlewareDelegate BuildPipeline(IServiceProvider provider, EventMiddlewareDelegate terminalDelegate)
+    {
+        EventMiddlewareDelegate pipeline = terminalDelegate;
+        // Reverse to build from inside out
+        foreach (var middlewareType in Enumerable.Reverse(_options.MiddlewareTypes))
+        {
+            var middlewareInstance = provider.GetRequiredService(middlewareType) as Middleware.IEventBusMiddleware;
+            if (middlewareInstance is null)
+            {
+                _logger?.LogError(
+                    "Middleware type {MiddlewareType} could not be resolved or is not an IEventBusMiddleware.",
+                    middlewareType.FullName);
+                throw new InvalidOperationException(
+                    $"Middleware type {middlewareType.FullName} is not registered or does not implement IEventBusMiddleware.");
+            }
+
+            var currentNext = pipeline;
+            pipeline = async ctx => await middlewareInstance.InvokeAsync(ctx, currentNext);
+        }
+
+        return pipeline;
     }
 
     /// <summary>
