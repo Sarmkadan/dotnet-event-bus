@@ -39,7 +39,8 @@ public sealed class EventBus : IEventBus
     private readonly IServiceProvider _serviceProvider;
     private readonly SemaphoreSlim _concurrencyLimiter;
     private readonly Dictionary<string, List<Subscription>> _subscriptions = new();
-    private readonly Dictionary<string, TaskCompletionSource<object?>> _pendingRequests = new();
+    // One request handler per request type, stored as IRequestHandler<TRequest, TResponse> boxed as object.
+    private readonly Dictionary<Type, object> _requestHandlers = new();
     // Types that raw distributed payloads may be deserialized into, keyed by FullName and AssemblyQualifiedName.
     // A null value marks a FullName shared by two different types, which must not resolve.
     private readonly Dictionary<string, Type?> _knownEventTypes = new();
@@ -321,7 +322,8 @@ public sealed class EventBus : IEventBus
     }
 
     /// <summary>
-    /// Sends a request and awaits a response. Intended for request/reply over a distributed transport.
+    /// Sends a request to the handler registered for <typeparamref name="TRequest"/> and awaits its response.
+    /// The handler runs in-process on the caller's task.
     /// </summary>
     /// <typeparam name="TRequest">The request type.</typeparam>
     /// <typeparam name="TResponse">The response type.</typeparam>
@@ -331,8 +333,10 @@ public sealed class EventBus : IEventBus
     /// <param name="cancellationToken">Token that cancels the request.</param>
     /// <returns>The response produced by the remote handler.</returns>
     /// <exception cref="ArgumentNullException">Thrown when <paramref name="request"/> is <c>null</c>.</exception>
-    /// <exception cref="ConfigurationException">Thrown when no distributed transport is configured.</exception>
-    /// <exception cref="NotImplementedException">Thrown always in the current version; the distributed transport is not implemented.</exception>
+    /// <exception cref="NoHandlersRegisteredException">Thrown when no handler is registered for <typeparamref name="TRequest"/> with the requested <typeparamref name="TResponse"/>.</exception>
+    /// <exception cref="TimeoutException">Thrown when the effective timeout elapses before the handler completes.</exception>
+    /// <exception cref="OperationCanceledException">Thrown when <paramref name="cancellationToken"/> is cancelled.</exception>
+    /// <exception cref="NotImplementedException">Thrown when <c>IsDistributed</c> is <c>true</c>; the distributed transport is not implemented.</exception>
     public async Task<TResponse> SendAsync<TRequest, TResponse>(
         TRequest request,
         string? correlationId = null,
@@ -362,16 +366,37 @@ public sealed class EventBus : IEventBus
             // 3. Fallback to _options.RequestTimeout (already set as initial effectiveTimeout)
         }
 
-        if (_options.IsDistributed == false || _options.DistributedTransportType == null)
+        if (_options.IsDistributed)
         {
-            throw new ConfigurationException(
-                "Request/reply pattern requires distributed transport configuration. " +
-                $"Configured timeout for this request: {effectiveTimeout.TotalSeconds} seconds.");
+            // The distributed transport itself is not implemented.
+            throw new NotImplementedException("Request/reply pattern requires distributed transport configuration");
         }
 
-        // The actual request/reply implementation would go here, utilizing effectiveTimeout
-        // For now, we keep the NotImplementedException as the distributed transport itself is not implemented.
-        throw new NotImplementedException("Request/reply pattern requires distributed transport configuration");
+        IRequestHandler<TRequest, TResponse>? handler;
+        lock (_subscriptionLock)
+        {
+            _requestHandlers.TryGetValue(requestType, out var registered);
+            handler = registered as IRequestHandler<TRequest, TResponse>;
+        }
+
+        if (handler is null)
+            throw new NoHandlersRegisteredException(requestType.FullName ?? requestType.Name);
+
+        using var timeoutCts = new CancellationTokenSource(effectiveTimeout);
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
+
+        try
+        {
+            // WaitAsync enforces the timeout even when the handler ignores its cancellation token.
+            return await handler.Handle(request, linkedCts.Token).WaitAsync(linkedCts.Token);
+        }
+        catch (OperationCanceledException ex) when (
+            timeoutCts.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+        {
+            throw new TimeoutException(
+                $"Request {requestType.FullName ?? requestType.Name} timed out after {effectiveTimeout.TotalSeconds} seconds.",
+                ex);
+        }
     }
 
     /// <summary>
@@ -476,13 +501,16 @@ public sealed class EventBus : IEventBus
     }
 
     /// <summary>
-    /// Registers a request handler for request/reply messaging.
+    /// Registers the in-process handler for <typeparamref name="TRequest"/> requests.
+    /// Only one handler can be registered per request type.
     /// </summary>
     /// <typeparam name="TRequest">The request type.</typeparam>
     /// <typeparam name="TResponse">The response type.</typeparam>
     /// <param name="handler">The request handler.</param>
-    /// <returns>A disposable that removes the registration when disposed.</returns>
-    /// <exception cref="NotImplementedException">Thrown always in the current version; requires a distributed transport that is not implemented.</exception>
+    /// <returns>A disposable that removes the registration when disposed. Disposing it more than once has no further effect.</returns>
+    /// <exception cref="ArgumentNullException">Thrown when <paramref name="handler"/> is <c>null</c>.</exception>
+    /// <exception cref="InvalidOperationException">Thrown when a handler is already registered for <typeparamref name="TRequest"/>.</exception>
+    /// <exception cref="NotImplementedException">Thrown when <c>IsDistributed</c> is <c>true</c>; the distributed transport is not implemented.</exception>
     public IDisposable SubscribeRequest<TRequest, TResponse>(
         IRequestHandler<TRequest, TResponse> handler)
         where TRequest : class
@@ -490,7 +518,23 @@ public sealed class EventBus : IEventBus
     {
         ArgumentNullException.ThrowIfNull(handler);
 
-        throw new NotImplementedException("Request handlers require distributed transport configuration");
+        if (_options.IsDistributed)
+            throw new NotImplementedException("Request handlers require distributed transport configuration");
+
+        var requestType = typeof(TRequest);
+
+        lock (_subscriptionLock)
+        {
+            if (_requestHandlers.ContainsKey(requestType))
+            {
+                throw new InvalidOperationException(
+                    $"A request handler is already registered for {requestType.FullName ?? requestType.Name}.");
+            }
+
+            _requestHandlers[requestType] = handler;
+        }
+
+        return new RequestHandlerRegistration(this, requestType);
     }
 
     /// <summary>
@@ -868,6 +912,34 @@ public sealed class EventBus : IEventBus
             {
                 _eventBus.UnsubscribeAsync(_subscriptionId).GetAwaiter().GetResult();
                 _disposed = true;
+            }
+        }
+    }
+
+    /// <summary>
+    /// Disposable handle returned from <see cref="SubscribeRequest{TRequest,TResponse}"/>. Disposing it removes the request handler.
+    /// </summary>
+    private sealed class RequestHandlerRegistration : IDisposable
+    {
+        private readonly EventBus _eventBus;
+        private readonly Type _requestType;
+        private bool _disposed;
+
+        public RequestHandlerRegistration(EventBus eventBus, Type requestType)
+        {
+            _eventBus = eventBus;
+            _requestType = requestType;
+        }
+
+        public void Dispose()
+        {
+            lock (_eventBus._subscriptionLock)
+            {
+                if (_disposed)
+                    return;
+
+                _disposed = true;
+                _eventBus._requestHandlers.Remove(_requestType);
             }
         }
     }
